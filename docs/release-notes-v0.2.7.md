@@ -5,6 +5,7 @@ jmd starts ~20% faster (renderer boot ~36% faster), and reliably carries setting
 | File | For |
 | --- | --- |
 | `jmd-0.2.7-arm64.dmg` | macOS — Apple Silicon |
+| `jmd-Setup-0.2.7.exe` | Windows — x64 |
 
 If you are on v0.2.0 or later, there is nothing to download: jmd offers this
 update on its own shortly after launch, or from Check for Updates… in the jmd
@@ -12,13 +13,11 @@ menu.
 
 Apple Silicon only on macOS; the Intel (x64) build has been discontinued. The
 macOS build is signed with a Developer ID certificate and notarized by Apple,
-so it opens without a Gatekeeper warning.
+so it opens without a Gatekeeper warning. The Windows installer is unsigned.
 
-The other files attached here — the zip, its blockmap and `latest-mac.yml` —
-are what the updater reads. They are not something to download by hand.
-
-No Windows build accompanies this one; it is built on a separate machine and
-may be added to this release later.
+The other files attached here — the zip, blockmaps, `latest-mac.yml`, and
+`latest.yml` — are what the updater reads. They are not something to download
+by hand.
 
 ## What changed since v0.2.6
 

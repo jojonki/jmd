@@ -41,10 +41,15 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $exe = Get-ChildItem -Path release -Filter "*.exe" | Select-Object -First 1 -ExpandProperty FullName
-          $blockmap = Get-ChildItem -Path release -Filter "*.exe.blockmap" | Select-Object -First 1 -ExpandProperty FullName
+          $exe = Get-ChildItem -Path release -Filter "*.exe" | Select-Object -First 1
+          $blockmap = Get-ChildItem -Path release -Filter "*.exe.blockmap" | Select-Object -First 1
           $latest = (Resolve-Path "release/latest.yml").Path
           if (-not $exe -or -not $blockmap) {
             throw "Expected .exe and .exe.blockmap in release/"
           }
-          gh release upload "$env:RELEASE_TAG" "$exe" "$blockmap" "$latest" --clobber
+          # Match latest.yml's hyphenated filenames (GitHub turns spaces into dots on upload).
+          $exeTarget = Join-Path $exe.DirectoryName ($exe.Name -replace ' ', '-')
+          $bmTarget = Join-Path $blockmap.DirectoryName ($blockmap.Name -replace ' ', '-')
+          if ($exe.FullName -ne $exeTarget) { Move-Item $exe.FullName $exeTarget -Force }
+          if ($blockmap.FullName -ne $bmTarget) { Move-Item $blockmap.FullName $bmTarget -Force }
+          gh release upload "$env:RELEASE_TAG" "$exeTarget" "$bmTarget" "$latest" --clobber
