@@ -1,4 +1,4 @@
-import { renderMarkdown } from '../markdown/renderer.js';
+import { getRenderer, loadRenderer } from '../markdown/lazy.js';
 
 /** Elements that are never editable inside the preview. */
 const ATOMIC_SELECTOR = '.math, pre, .raw-html, .footnotes, hr, table thead';
@@ -26,6 +26,8 @@ export class Preview {
      * @type {(() => void)|null}
      */
     this.onPatch = null;
+    /** Called when a deferred render finishes after renderer.js finishes loading. */
+    this.onDeferredRender = null;
   }
 
   setBasePath(filePath) {
@@ -39,8 +41,27 @@ export class Preview {
     if (source === this.lastSource) return;
     this.lastSource = source;
 
+    if (!source) {
+      if (this.root.childNodes.length) this.root.replaceChildren();
+      this.onPatch?.();
+      return;
+    }
+
+    const renderer = getRenderer();
+    if (!renderer) {
+      const pending = source;
+      loadRenderer().then(() => {
+        if (this.lastSource !== pending) return;
+        this.lastSource = null;
+        this.render(pending);
+        this.syncAtomic();
+        this.onDeferredRender?.();
+      });
+      return;
+    }
+
     const template = document.createElement('template');
-    template.innerHTML = renderMarkdown(source);
+    template.innerHTML = renderer.renderMarkdown(source);
     // Assets are resolved while the fragment is still inert, so the browser
     // never fires a request for the unresolved relative URL.
     this.resolveAssets(template.content);

@@ -2,28 +2,24 @@ import './styles/themes.css';
 import './styles/app.css';
 import './styles/markdown.css';
 
-import { Editor } from './editor/editor.js';
-import { defineVimCommands } from './editor/vim.js';
+import { Editor, registerVimCommands } from './editor/editor.js';
 import { Preview } from './preview/preview.js';
-import { PreviewEditor } from './preview/wysiwyg.js';
+import { PreviewEditor, loadTurndown } from './preview/wysiwyg.js';
 import { PreviewFind } from './preview/find.js';
 import {
   DEFAULT_THEME,
   DEFAULT_WIDTHS,
   THEMES,
+  THEME_BACKGROUNDS,
   applyTheme,
   applyAccent,
   applyWidth,
   normalizeHex,
   normalizeWidths,
 } from './themes.js';
-import { exportDocument } from './export.js';
-import { upgradeRendered } from './markdown/renderer.js';
-import { loadAll, onLoaded } from './markdown/lazy.js';
+import { getRenderer, loadRenderer, loadAll, onLoaded } from './markdown/lazy.js';
 import { TabBar, TAB_MIME } from './tabs.js';
 import { Shortcuts, formatAccel } from './shortcuts.js';
-import { createSettingsPanel } from './settings-panel.js';
-import { createAboutPanel } from './about-panel.js';
 
 const bridge = window.jmd;
 const $ = (id) => document.getElementById(id);
@@ -60,6 +56,7 @@ document.body.dataset.platform = bridge?.platform ?? 'browser';
 // ------------------------------------------------------------------ settings
 
 const SETTINGS_KEY = 'jmd.settings';
+let booting = true;
 const settings = {
   theme: DEFAULT_THEME,
   accent: null,
@@ -74,15 +71,33 @@ const settings = {
   ...readSettings(),
 };
 
+// Keep layout and wysiwyg consistent before applying anything at boot.
+settings.layout = ['editor', 'split', 'preview'].includes(settings.layout) ? settings.layout : 'split';
+settings.split = Math.min(80, Math.max(20, Number(settings.split) || 50));
+settings.widths = normalizeWidths(settings.widths);
+if (settings.layout === 'editor') settings.wysiwyg = false;
+else if (settings.layout === 'preview') settings.wysiwyg = true;
+else settings.wysiwyg = !!settings.wysiwyg;
+
 function readSettings() {
+  const fromMain = bridge?.getSettings?.();
+  if (fromMain && typeof fromMain === 'object') return fromMain;
   try {
-    return JSON.parse(localStorage.getItem(SETTINGS_KEY)) ?? {};
+    const legacy = JSON.parse(localStorage.getItem(SETTINGS_KEY));
+    if (legacy && typeof legacy === 'object') {
+      // One-time migration from localStorage to durable main-process settings.json.
+      bridge?.saveSettings?.(legacy);
+      return legacy;
+    }
   } catch {
-    return {};
+    /* ignore */
   }
+  return {};
 }
 
 function saveSettings() {
+  if (booting) return;
+  bridge?.saveSettings?.(settings);
   try {
     localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
   } catch {
@@ -90,11 +105,20 @@ function saveSettings() {
   }
 }
 
+// Apply visual theme/layout variables immediately before building EditorView
+// so the very first paint matches the user's persisted view with zero flash.
+settings.theme = applyTheme(settings.theme);
+settings.accent = applyAccent(normalizeHex(settings.accent));
+settings.widths = applyWidth({ wide: settings.wide, widths: settings.widths });
+el.panes.className = `layout-${settings.layout}`;
+el.panes.style.setProperty('--split', `${settings.split}%`);
+
 const shortcuts = new Shortcuts(settings.shortcuts);
 
 // -------------------------------------------------------------------- render
 
 const preview = new Preview(el.preview, el.previewPane);
+preview.onDeferredRender = () => previewFind.reindex();
 
 const previewFind = new PreviewFind(
   el.preview,
@@ -750,7 +774,8 @@ function refreshVimStatus() {
 
 function setTheme(id) {
   settings.theme = applyTheme(id);
-  bridge?.setBackground?.(getComputedStyle(document.documentElement).getPropertyValue('--bg').trim());
+  const bg = THEME_BACKGROUNDS[settings.theme];
+  if (bg) bridge?.setBackground?.(bg);
   saveSettings();
   settingsPanel?.syncAppearance();
 }
@@ -838,9 +863,21 @@ async function save({ as = false } = {}) {
   return true;
 }
 
+let exportMod = null;
+let exportPromise = null;
+function loadExport() {
+  if (exportMod) return Promise.resolve(exportMod);
+  exportPromise ??= import('./export.js').then((mod) => {
+    exportMod = mod;
+    return mod;
+  });
+  return exportPromise;
+}
+
 function buildExportHtml() {
   previewEditor.commit({ rerender: true });
-  return exportDocument({
+  if (!exportMod) return '';
+  return exportMod.exportDocument({
     title: (bridge?.basename?.(active?.path) ?? 'Untitled').replace(/\.[^.]+$/, ''),
     bodyHtml: el.preview.innerHTML,
     theme: settings.theme,
@@ -851,8 +888,8 @@ function buildExportHtml() {
 
 async function exportHtml() {
   // An export is read without jmd, so it must not carry the plain-text stand-ins.
-  await loadAll();
-  upgradeRendered(el.preview);
+  await Promise.all([loadAll(), loadRenderer(), loadExport()]);
+  getRenderer()?.upgradeRendered(el.preview);
   const html = buildExportHtml();
   const result = await bridge?.exportHtml({ path: active?.path, html });
   if (result) flash(`Exported ${bridge?.basename?.(result.path) ?? ''}`);
@@ -862,7 +899,7 @@ async function exportHtml() {
  * The `:` line acts on the document in front of you: `:w` saves it, `:q` closes
  * its tab (and, as the last one, the window), `!` skips the questions.
  */
-defineVimCommands({
+registerVimCommands({
   write: (name) => {
     if (name) flash(`":w ${name}" is not supported — use Save As`);
     else save();
@@ -880,33 +917,78 @@ defineVimCommands({
 
 // ----------------------------------------------------------------- settings UI
 
-const settingsPanel = createSettingsPanel({
-  shortcuts,
-  settings,
-  onTheme: (id) => setTheme(id),
-  onAccent: (color) => setAccent(color),
-  onLayout: (layout) => setLayout(layout),
-  onWide: (wide) => setWide(wide),
-  onWidths: (widths) => setWidths(widths),
-  onVim: (enabled) => setVim(enabled),
-  onShortcuts: () => {
-    settings.shortcuts = shortcuts.toJSON();
-    saveSettings();
-    publishShortcuts();
+/** Built lazily on first open so hidden dialog DOM and handlers stay off the startup path. */
+let realSettingsPanel = null;
+let settingsPanelPromise = null;
+function ensureSettingsPanel() {
+  if (realSettingsPanel) return Promise.resolve(realSettingsPanel);
+  settingsPanelPromise ??= import('./settings-panel.js').then(({ createSettingsPanel }) => {
+    realSettingsPanel = createSettingsPanel({
+      shortcuts,
+      settings,
+      onTheme: (id) => setTheme(id),
+      onAccent: (color) => setAccent(color),
+      onLayout: (layout) => setLayout(layout),
+      onWide: (wide) => setWide(wide),
+      onWidths: (widths) => setWidths(widths),
+      onVim: (enabled) => setVim(enabled),
+      onShortcuts: () => {
+        settings.shortcuts = shortcuts.toJSON();
+        saveSettings();
+        publishShortcuts();
+      },
+      onSection: (section) => {
+        if (settings.settingsSection === section) return;
+        settings.settingsSection = section;
+        saveSettings();
+      },
+    });
+    return realSettingsPanel;
+  });
+  return settingsPanelPromise;
+}
+
+const settingsPanel = {
+  open: (section) => ensureSettingsPanel().then((panel) => panel.open(section)),
+  close: () => realSettingsPanel?.close(),
+  toggle: (section) => {
+    if (realSettingsPanel?.isOpen) realSettingsPanel.close();
+    else ensureSettingsPanel().then((panel) => panel.open(section));
   },
-  onSection: (section) => {
-    if (settings.settingsSection === section) return;
-    settings.settingsSection = section;
-    saveSettings();
+  get isOpen() {
+    return realSettingsPanel?.isOpen ?? false;
   },
-});
+  syncAppearance: () => realSettingsPanel?.syncAppearance(),
+  syncEditor: () => realSettingsPanel?.syncEditor(),
+};
 
 el.settingsBtn.addEventListener('click', () => settingsPanel.toggle());
 
-const aboutPanel = createAboutPanel({
-  openExternal: (url) => bridge?.openExternal(url),
-  versions: bridge?.versions,
-});
+let realAboutPanel = null;
+let aboutPanelPromise = null;
+function ensureAboutPanel() {
+  if (realAboutPanel) return Promise.resolve(realAboutPanel);
+  aboutPanelPromise ??= import('./about-panel.js').then(({ createAboutPanel }) => {
+    realAboutPanel = createAboutPanel({
+      openExternal: (url) => bridge?.openExternal(url),
+      versions: bridge?.versions,
+    });
+    return realAboutPanel;
+  });
+  return aboutPanelPromise;
+}
+
+const aboutPanel = {
+  open: () => ensureAboutPanel().then((panel) => panel.open()),
+  close: () => realAboutPanel?.close(),
+  toggle: () => {
+    if (realAboutPanel?.isOpen) realAboutPanel.close();
+    else ensureAboutPanel().then((panel) => panel.open());
+  },
+  get isOpen() {
+    return realAboutPanel?.isOpen ?? false;
+  },
+};
 
 // ------------------------------------------------------------------ actions
 
@@ -1055,41 +1137,72 @@ window.__jmd = {
 // Math and code highlighting load after the first paint (see markdown/lazy.js).
 // Whatever was rendered without them is brought up to date where it stands.
 onLoaded(() => {
-  if (upgradeRendered(el.preview)) previewFind.reindex();
+  if (getRenderer()?.upgradeRendered(el.preview)) previewFind.reindex();
 });
 
-setTheme(settings.theme);
-setAccent(settings.accent);
-setSplit(settings.split);
-settings.widths = normalizeWidths(settings.widths);
-setWide(settings.wide);
-setLayout(['editor', 'split', 'preview'].includes(settings.layout) ? settings.layout : 'split');
+const bg = THEME_BACKGROUNDS[settings.theme];
+if (bg) bridge?.setBackground?.(bg);
+el.statusWidth.textContent = settings.wide ? 'Wide' : 'Normal';
+el.statusWidth.dataset.width = settings.wide ? 'wide' : 'normal';
+el.statusLayout.textContent = ({ editor: 'Editor', split: 'Split', preview: 'Preview' })[settings.layout];
+el.statusLayout.dataset.layout = settings.layout;
+el.statusMode.textContent = settings.wysiwyg ? 'Preview editing' : 'Source';
 // The boot sequence below decides where the caret lands, so no announcement.
-setVim(settings.vim, { announce: false });
+if (settings.vim) setVim(true, { announce: false });
 publishShortcuts();
 
 (async () => {
   const initial = new URLSearchParams(location.search).get('file');
   if (initial && bridge) {
     try {
-      const { path, content } = await bridge.readFile(initial);
+      const [{ path, content }] = await Promise.all([bridge.readFile(initial), loadRenderer()]);
       newTab({ path, content });
     } catch (error) {
+      await loadRenderer();
       newTab({ content: `# Could not open file\n\n\`\`\`\n${String(error)}\n\`\`\`\n` });
     }
   } else {
-    newTab({ content: '' });
+    // Reuse the EditorView's initial empty EditorState instead of creating a second one.
+    const tab = {
+      id: ++tabSeq,
+      path: null,
+      saved: '',
+      state: editor.view.state,
+      previewScroll: 0,
+      editorScroll: 0,
+    };
+    tabs.push(tab);
+    active = tab;
+    renderTabs();
+    refreshChrome();
+    refreshCounts();
+    refreshCursor(editor.view.state);
   }
-  if (settings.wysiwyg) setWysiwyg(true);
-  else el.statusMode.textContent = 'Source';
   if (settings.wysiwyg) {
+    previewEditor.setEnabled(true);
     previewEditor.focus();
     // Electron may activate the BrowserWindow just after renderer startup,
     // moving focus back to the web contents itself. Reassert the intended
     // empty-document caret once the first frame has been presented.
     requestAnimationFrame(() => previewEditor.focus());
-  } else editor.focus();
-  // Fetch them anyway once the window is up and idle, so the first fence or
-  // formula typed is already highlighted.
-  requestAnimationFrame(() => requestIdleCallback(() => loadAll(), { timeout: 2000 }));
+  } else {
+    editor.focus();
+  }
+  booting = false;
+
+  // Warm up markdown renderer + turndown right after first paint so the first
+  // keystroke in either pane is instant, and defer heavier libraries until idle.
+  requestAnimationFrame(() => {
+    setTimeout(() => {
+      loadRenderer();
+      loadTurndown();
+    }, 0);
+  });
+  setTimeout(() => {
+    requestIdleCallback(() => {
+      loadAll();
+      loadExport();
+      editor.ensureCodeLanguages();
+    }, { timeout: 3000 });
+  }, 1500);
 })();

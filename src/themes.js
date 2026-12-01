@@ -15,6 +15,22 @@ export const THEMES = [
 
 export const DEFAULT_THEME = 'github';
 
+/** Background hex of each theme (matches `src/styles/themes.css`), avoiding forced style recalcs. */
+export const THEME_BACKGROUNDS = {
+  github: '#ffffff',
+  paper: '#fbf8f3',
+  'solarized-light': '#fdf6e3',
+  'catppuccin-latte': '#eff1f5',
+  sakura: '#fff7f9',
+  nord: '#2e3440',
+  dracula: '#282a36',
+  'gruvbox-dark': '#1d2021',
+  'tokyo-night': '#1a1b26',
+  'rose-pine': '#191724',
+  midnight: '#0b0d10',
+  synthwave: '#241b2f',
+};
+
 // ------------------------------------------------------------- text column
 
 /**

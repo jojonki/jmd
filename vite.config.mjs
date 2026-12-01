@@ -11,7 +11,8 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
-    target: 'chrome130',
+    target: 'chrome134',
+    modulePreload: false,
     assetsInlineLimit: 0,
   },
   server: {

@@ -16,7 +16,6 @@ import {
   insertNewlineContinueMarkupCommand,
   deleteMarkupBackward,
 } from '@codemirror/lang-markdown';
-import { languages } from '@codemirror/language-data';
 import {
   syntaxHighlighting,
   HighlightStyle,
@@ -25,7 +24,40 @@ import {
 } from '@codemirror/language';
 import { searchKeymap, highlightSelectionMatches, openSearchPanel } from '@codemirror/search';
 import { tags as t } from '@lezer/highlight';
-import { vimExtension, watchVim } from './vim.js';
+
+/** Loaded on demand when Vim mode is enabled, keeping @replit/codemirror-vim out of startup. */
+let vimMod = null;
+let vimPromise = null;
+let vimCommandHandlers = null;
+
+export function registerVimCommands(handlers) {
+  vimCommandHandlers = handlers;
+  if (vimMod) vimMod.defineVimCommands(handlers);
+}
+
+function loadVim() {
+  if (vimMod) return Promise.resolve(vimMod);
+  vimPromise ??= import('./vim.js').then((mod) => {
+    vimMod = mod;
+    if (vimCommandHandlers) mod.defineVimCommands(vimCommandHandlers);
+    return mod;
+  });
+  return vimPromise;
+}
+
+/** Loaded on demand when a fenced code block appears (or on idle), keeping 100+ language descriptors out of startup. */
+let codeLanguages = null;
+let langPromise = null;
+const HAS_FENCE = /(?:^|\n)[ \t]*(?:`{3,}|~{3,})/;
+
+function loadCodeLanguages() {
+  if (codeLanguages) return Promise.resolve(codeLanguages);
+  langPromise ??= import('@codemirror/language-data').then((mod) => {
+    codeLanguages = mod.languages;
+    return codeLanguages;
+  });
+  return langPromise;
+}
 
 /**
  * Markdown syntax colouring. Every colour is a CSS variable so switching the
@@ -213,10 +245,14 @@ export class Editor {
     this.vim = false;
     /** Holds the vim extension so it can be swapped without rebuilding a state. */
     this.vimCompartment = new Compartment();
+    /** Holds the markdown language extension so fenced-code languages can be added lazily. */
+    this.langCompartment = new Compartment();
 
     const updateListener = EditorView.updateListener.of((update) => {
       if (update.docChanged && !this.applyingRemoteEdit) {
-        options.onChange?.(update.state.doc.toString());
+        const text = update.state.doc.toString();
+        if (!codeLanguages && HAS_FENCE.test(text)) this.ensureCodeLanguages();
+        options.onChange?.(text);
       }
       if (update.selectionSet || update.docChanged) {
         options.onCursor?.(update.state);
@@ -239,7 +275,6 @@ export class Editor {
       highlightActiveLine(),
       highlightSelectionMatches(),
       syntaxHighlighting(highlightStyle),
-      markdown({ base: markdownLanguage, codeLanguages: languages, addKeymap: false }),
       // The markdown keymap the line above would have installed, with Enter
       // routed through the list handling in markdownEnter. Same precedence it
       // uses, so these still win over the default Enter and Backspace.
@@ -262,21 +297,39 @@ export class Editor {
     return this.view.dom;
   }
 
+  #markdownExtension() {
+    return codeLanguages
+      ? markdown({ base: markdownLanguage, codeLanguages, addKeymap: false })
+      : markdown({ base: markdownLanguage, addKeymap: false });
+  }
+
+  /** Load @codemirror/language-data and attach it to the live editor. */
+  ensureCodeLanguages() {
+    if (codeLanguages) return Promise.resolve();
+    return loadCodeLanguages().then(() => {
+      this.view.dispatch({ effects: this.langCompartment.reconfigure(this.#markdownExtension()) });
+    });
+  }
+
   /** A detached state for a document the view is not currently showing. */
   createState(text) {
+    if (!codeLanguages && text && HAS_FENCE.test(text)) this.ensureCodeLanguages();
     return EditorState.create({
       doc: text,
-      extensions: [this.vimCompartment.of(vimExtension(this.vim)), ...this.extensions],
+      extensions: [
+        this.vimCompartment.of(this.vim && vimMod ? vimMod.vimExtension(true) : []),
+        this.langCompartment.of(this.#markdownExtension()),
+        ...this.extensions,
+      ],
     });
   }
 
   /** Swap the whole document — history, selection and all — into the view. */
   setState(state) {
     this.applyingRemoteEdit = true;
-    // A tab parked while vim mode was in the other setting still carries that
-    // configuration; reconciling on the way in is what spares every other tab
-    // from being walked whenever the setting changes.
-    this.view.setState(this.#withVim(state));
+    // A tab parked while vim mode (or codeLanguages) was in the other setting still
+    // carries that configuration; reconciling on the way in spares walking every tab.
+    this.view.setState(this.#reconcile(state));
     this.applyingRemoteEdit = false;
     this.#reportVim();
     // A whole-state swap goes around the update listener, so the caret readout
@@ -289,23 +342,43 @@ export class Editor {
    * tabs are reconfigured as they come back through `setState`.
    */
   setVim(enabled) {
-    if (this.vim === !!enabled) return;
-    this.vim = !!enabled;
-    this.view.dispatch({ effects: this.vimCompartment.reconfigure(vimExtension(this.vim)) });
-    this.#reportVim();
+    const next = !!enabled;
+    if (this.vim === next) return;
+    this.vim = next;
+    if (!next) {
+      if (vimMod) {
+        this.view.dispatch({ effects: this.vimCompartment.reconfigure(vimMod.vimExtension(false)) });
+      }
+      this.#reportVim();
+      return;
+    }
+    if (vimMod) {
+      this.view.dispatch({ effects: this.vimCompartment.reconfigure(vimMod.vimExtension(true)) });
+      this.#reportVim();
+      return;
+    }
+    loadVim().then((mod) => {
+      if (!this.vim) return;
+      this.view.dispatch({ effects: this.vimCompartment.reconfigure(mod.vimExtension(true)) });
+      this.#reportVim();
+    });
   }
 
-  /** The same state, configured for the vim setting in force. */
-  #withVim(state) {
-    return state.update({
-      effects: this.vimCompartment.reconfigure(vimExtension(this.vim)),
-    }).state;
+  /** The same state, configured for the vim & language settings in force. */
+  #reconcile(state) {
+    const effects = [
+      this.vimCompartment.reconfigure(this.vim && vimMod ? vimMod.vimExtension(true) : []),
+    ];
+    if (codeLanguages) {
+      effects.push(this.langCompartment.reconfigure(this.#markdownExtension()));
+    }
+    return state.update({ effects }).state;
   }
 
   /** Keep whoever is showing the mode in step with the editor. */
   #reportVim() {
     if (!this.options.onVim) return;
-    if (this.vim) watchVim(this.view, this.options.onVim);
+    if (this.vim && vimMod) vimMod.watchVim(this.view, this.options.onVim);
     else this.options.onVim(null);
   }
 

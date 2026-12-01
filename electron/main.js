@@ -3,7 +3,9 @@ const path = require('node:path');
 const fs = require('node:fs/promises');
 const fsSync = require('node:fs');
 const { pathToFileURL } = require('node:url');
-const { checkForUpdates, checkOnStartup, cancelPendingInstall } = require('./updater');
+
+let updaterMod = null;
+const getUpdaterMod = () => (updaterMod ??= require('./updater'));
 
 const isMac = process.platform === 'darwin';
 const devServer = process.env.JMD_DEV_SERVER;
@@ -33,35 +35,123 @@ function registerFileProtocol() {
 const windows = new Set();
 
 /**
- * The background of the theme in use, kept on disk so the next launch can show
- * its window straight away in the right colour instead of waiting for the page
- * to paint. The renderer reports it whenever the theme changes.
+ * Persistent app state kept in `userData/settings.json` so settings, theme
+ * background, menu accelerators and window bounds survive every launch —
+ * including closing the last tab via `win.destroy()`, which bypasses
+ * Chromium's asynchronous localStorage flush.
  */
-const backgroundFile = () => path.join(app.getPath('userData'), 'window-background');
+const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
+const legacyBackgroundFile = () => path.join(app.getPath('userData'), 'window-background');
 const HEX = /^#[0-9a-f]{6}$/i;
-let themeBackground;
 
-function storedBackground() {
-  if (themeBackground === undefined) {
+/** @type {{ renderer?: object, background?: string|null, bounds?: object, accelerators?: Record<string, string> }|null} */
+let persisted = null;
+let saveTimer = null;
+let saveDirty = false;
+
+function readPersisted() {
+  if (persisted) return persisted;
+  let data = {};
+  try {
+    const parsed = JSON.parse(fsSync.readFileSync(settingsFile(), 'utf8'));
+    if (parsed && typeof parsed === 'object') data = parsed;
+  } catch {
+    /* first launch or corrupt file */
+  }
+  if (!data.background) {
     try {
-      const value = fsSync.readFileSync(backgroundFile(), 'utf8').trim();
-      themeBackground = HEX.test(value) ? value : null;
+      const legacy = fsSync.readFileSync(legacyBackgroundFile(), 'utf8').trim();
+      if (HEX.test(legacy)) data.background = legacy;
     } catch {
-      themeBackground = null;
+      /* no legacy background file */
     }
   }
-  return themeBackground;
+  persisted = data;
+  return persisted;
 }
+
+function flushPersistedSync() {
+  if (!saveDirty || !persisted) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  saveDirty = false;
+  try {
+    fsSync.writeFileSync(settingsFile(), JSON.stringify(persisted));
+  } catch {
+    /* best effort */
+  }
+}
+
+function scheduleSavePersisted() {
+  saveDirty = true;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    if (!saveDirty || !persisted) return;
+    saveDirty = false;
+    fs.writeFile(settingsFile(), JSON.stringify(persisted)).catch(() => {
+      /* best effort */
+    });
+  }, 100);
+}
+
+function patchPersisted(patch) {
+  Object.assign(readPersisted(), patch);
+  scheduleSavePersisted();
+}
+
+function storedBackground() {
+  const bg = readPersisted().background;
+  return typeof bg === 'string' && HEX.test(bg) ? bg : null;
+}
+
+ipcMain.on('settings:get', (event) => {
+  event.returnValue = readPersisted().renderer ?? null;
+});
+
+ipcMain.on('settings:save', (_event, data) => {
+  if (!data || typeof data !== 'object') return;
+  patchPersisted({ renderer: data });
+});
 
 ipcMain.on('window:set-background', (event, color) => {
   if (typeof color !== 'string' || !HEX.test(color)) return;
   BrowserWindow.fromWebContents(event.sender)?.setBackgroundColor(color);
   if (color === storedBackground()) return;
-  themeBackground = color;
-  fs.writeFile(backgroundFile(), color).catch(() => {
-    /* best effort: the next launch falls back to the system colour */
-  });
+  patchPersisted({ background: color });
 });
+
+/** Return validated saved window bounds if they still sit on a connected display. */
+function initialWindowBounds() {
+  const saved = readPersisted().bounds;
+  const width = Number.isFinite(saved?.width) ? Math.max(600, Math.round(saved.width)) : 1280;
+  const height = Number.isFinite(saved?.height) ? Math.max(400, Math.round(saved.height)) : 820;
+  const out = { width, height, maximized: !!saved?.maximized };
+  if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) {
+    const offset = windows.size > 0 ? 24 : 0;
+    const x = Math.round(saved.x) + offset;
+    const y = Math.round(saved.y) + offset;
+    const visible = screen.getAllDisplays().some(({ workArea: a }) => (
+      x + 80 > a.x && x < a.x + a.width - 80 &&
+      y + 40 > a.y && y < a.y + a.height - 40
+    ));
+    if (visible) {
+      out.x = x;
+      out.y = y;
+    }
+  }
+  return out;
+}
+
+function captureWindowBounds(win) {
+  if (!win || win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
+  const prev = readPersisted().bounds ?? {};
+  const maximized = win.isMaximized();
+  const next = maximized
+    ? { ...prev, maximized: true }
+    : { ...win.getBounds(), maximized: false };
+  patchPersisted({ bounds: next });
+}
 
 /**
  * When each window was last brought forward. There is no z-order to ask for,
@@ -72,9 +162,11 @@ ipcMain.on('window:set-background', (event, color) => {
 const raisedAt = new Map();
 
 function createWindow(filePath = null, { show = true } = {}) {
+  const bounds = initialWindowBounds();
   const win = new BrowserWindow({
-    width: 1280,
-    height: 820,
+    width: bounds.width,
+    height: bounds.height,
+    ...(bounds.x !== undefined ? { x: bounds.x, y: bounds.y } : {}),
     minWidth: 600,
     minHeight: 400,
     show: false,
@@ -95,7 +187,20 @@ function createWindow(filePath = null, { show = true } = {}) {
   windows.add(win);
   raisedAt.set(win, Date.now());
   win.on('focus', () => raisedAt.set(win, Date.now()));
+  let boundsTimer = null;
+  const recordBounds = () => {
+    clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => captureWindowBounds(win), 250);
+  };
+  win.on('resize', recordBounds);
+  win.on('move', recordBounds);
+  win.on('close', () => {
+    clearTimeout(boundsTimer);
+    captureWindowBounds(win);
+    flushPersistedSync();
+  });
   win.on('closed', () => {
+    clearTimeout(boundsTimer);
     windows.delete(win);
     raisedAt.delete(win);
   });
@@ -103,7 +208,10 @@ function createWindow(filePath = null, { show = true } = {}) {
   // for a moment reads as the app opening, and it appears a third sooner than
   // waiting for ready-to-show. A caller that still has to place the window
   // (see tab:detach) shows it itself, so it is never seen in the wrong spot.
-  if (show) win.show();
+  if (show) {
+    if (bounds.maximized) win.maximize();
+    win.show();
+  }
 
   // Pass the file to open (if any) through the query string so the renderer
   // can load it as soon as it boots.
@@ -166,7 +274,7 @@ const LINKS = {
 /** Sits next to About: the app menu on macOS, the Help menu everywhere else. */
 const UPDATE_ITEM = {
   label: 'Check for Updates…',
-  click: () => checkForUpdates({ interactive: true }),
+  click: () => getUpdaterMod().checkForUpdates({ interactive: true }),
 };
 
 function buildMenu() {
@@ -463,7 +571,7 @@ ipcMain.handle('dialog:confirm-close', async (event, name) => {
   const choice = ['save', 'discard', 'cancel'][response];
   // Cancelling here is also how a restart-to-update is called off: the windows
   // it was closing stay open, so the pending install has to stand down.
-  if (choice === 'cancel') cancelPendingInstall();
+  if (choice === 'cancel' && updaterMod) updaterMod.cancelPendingInstall();
   return choice;
 });
 
@@ -535,7 +643,11 @@ ipcMain.on('window:set-represented-file', (event, filePath) => {
 
 ipcMain.on('window:close', (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
-  if (win) win.destroy();
+  if (win) {
+    captureWindowBounds(win);
+    flushPersistedSync();
+    win.destroy();
+  }
 });
 
 ipcMain.handle('shell:open-external', async (_e, url) => {
@@ -552,6 +664,7 @@ ipcMain.on('menu:accelerators', (_e, map) => {
   const next = JSON.stringify(map);
   if (next === JSON.stringify(accelerators)) return;
   accelerators = map;
+  patchPersisted({ accelerators: map });
   buildMenu();
 });
 
@@ -565,10 +678,15 @@ app.on('open-file', (event, filePath) => {
   else pendingFiles.push(filePath);
 });
 
+app.on('before-quit', () => {
+  for (const win of windows) captureWindowBounds(win);
+  flushPersistedSync();
+});
+
 app.whenReady().then(() => {
   registerFileProtocol();
-  buildMenu();
-  if (isMac && devIcon) app.dock.setIcon(devIcon);
+  // Create and start loading the window first so the renderer boots in
+  // parallel with native menu construction and dock icon setup.
   const cliFile = process.argv.slice(devServer ? 2 : 1).find((a) => /\.(md|markdown|mdown|mkd|txt)$/i.test(a));
   let first;
   if (pendingFiles.length) {
@@ -582,6 +700,11 @@ app.whenReady().then(() => {
     first = createWindow(cliFile || null);
   }
 
+  const savedAccels = readPersisted().accelerators;
+  if (savedAccels && typeof savedAccels === 'object') accelerators = savedAccels;
+  buildMenu();
+  if (isMac && devIcon) app.dock.setIcon(devIcon);
+
   // Development affordance: run a script against the freshly created window
   // (used by `npm run smoke` to drive the UI and capture screenshots).
   if (process.env.JMD_SMOKE) {
@@ -592,7 +715,9 @@ app.whenReady().then(() => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 
-  checkOnStartup();
+  if (app.isPackaged) {
+    setTimeout(() => getUpdaterMod().checkOnStartup(), 1000).unref();
+  }
 });
 
 app.on('window-all-closed', () => {

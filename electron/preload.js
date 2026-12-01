@@ -71,6 +71,9 @@ contextBridge.exposeInMainWorld('jmd', {
   closeWindow: () => ipcRenderer.send('window:close'),
   /** The theme's background, so the next window can open in it. */
   setBackground: (color) => ipcRenderer.send('window:set-background', color),
+  /** Durable settings stored in userData/settings.json by the main process. */
+  getSettings: () => ipcRenderer.sendSync('settings:get'),
+  saveSettings: (data) => ipcRenderer.send('settings:save', data),
 
   // Turn `![](./img/foo.png)` into a URL the preview can actually load. The
   // custom scheme works under both the dev server and the packaged file:// page.

@@ -8,11 +8,25 @@
  * upgrade what is already on screen in place (see `upgradeRendered`).
  */
 
-export const loaded = { hljs: null, katex: null };
+export const loaded = { hljs: null, katex: null, renderer: null };
 
 const listeners = new Set();
 let highlighter = null;
 let math = null;
+let rendererPromise = null;
+
+export function getRenderer() {
+  return loaded.renderer;
+}
+
+export function loadRenderer() {
+  if (loaded.renderer) return Promise.resolve(loaded.renderer);
+  rendererPromise ??= import('./renderer.js').then((mod) => {
+    loaded.renderer = mod;
+    return mod;
+  });
+  return rendererPromise;
+}
 
 const settle = (promise, what) =>
   promise
